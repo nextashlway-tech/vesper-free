@@ -1,0 +1,6 @@
+# Dependencies for vsp_resellers_bot.py (VSP RESELLERS Telegram bot).
+# Kept separate from requirements.txt so the dashboard/licence services
+# are not affected. Install into the existing venv with:
+#   /opt/vesperdash/venv/bin/pip install -r requirements-reseller-bot.txt
+python-telegram-bot>=21,<23
+cryptography>=42,<47
