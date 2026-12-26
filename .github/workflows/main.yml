@@ -1,0 +1,237 @@
+name: Build VESPER IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install server test dependencies
+        run: |
+          python3 -m venv .venv-server-tests
+          .venv-server-tests/bin/python -m pip install -r vesperdash/requirements.txt
+
+      - name: Test authenticated client API
+        run: .venv-server-tests/bin/python -m unittest discover -s vesperdash -v
+
+      - name: Test VESPER license API
+        run: |
+          .venv-server-tests/bin/python -m pip install -r license-api/requirements.txt
+          (cd license-api && ../.venv-server-tests/bin/python -m unittest test_server -v)
+
+      - name: Verify embedded localization table
+        run: python3 generate_embedded_localizations.py --check
+
+      - name: Runtime localization smoke test
+        run: |
+          swiftc ThreeOneOSFive/helpers/EmbeddedLocalizations.generated.swift verify_embedded_localizations.swift -o "$RUNNER_TEMP/vesper-localization-test"
+          "$RUNNER_TEMP/vesper-localization-test"
+
+      - name: Verify private storage and release stripping
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          with Path("ThreeOneOSFive/Info.plist").open("rb") as stream:
+              info = plistlib.load(stream)
+          assert info.get("UIFileSharingEnabled") is False
+          assert info.get("LSSupportsOpeningDocumentsInPlace") is False
+          project = Path("ThreeOneOSFive.xcodeproj/project.pbxproj").read_text()
+          release = project.split("3105A602 /* Release */ = {", 1)[1].split("name = Release;", 1)[0]
+          for setting in ("COPY_PHASE_STRIP = YES;", "STRIP_INSTALLED_PRODUCT = YES;", 'SWIFT_OPTIMIZATION_LEVEL = "-O";', "SWIFT_COMPILATION_MODE = wholemodule;"):
+              assert setting in release, setting
+          for source in ("ThreeOneOSFive/helpers/PatchProjectLibrary.swift", "ThreeOneOSFive/helpers/PatchWorkspaceService.swift"):
+              text = Path(source).read_text()
+              assert 'protectedStoreDirectory = ".7c91e4a2"' in text
+              assert "FileProtectionType.complete" in text
+          assert 'appendingPathComponent(".p"' in Path("ThreeOneOSFive/helpers/PatchProjectLibrary.swift").read_text()
+          assert 'appendingPathComponent(".w"' in Path("ThreeOneOSFive/helpers/PatchWorkspaceService.swift").read_text()
+          assert "FileProtectionType.complete" in Path("ThreeOneOSFive/helpers/PatchTransaction.swift").read_text()
+          assert 'if item.hasPrefix(".") { continue }' in Path("ThreeOneOSFive/helpers/ContainerStore.swift").read_text()
+          store = Path("ThreeOneOSFive/helpers/PatchProjectStore.swift").read_text()
+          catalog_sync = store.split("func syncVesperDash(", 1)[1].split("func remotePatchKey(", 1)[0]
+          assert "downloadPackageFile" not in catalog_sync
+          assert "installImportedPackage" not in catalog_sync
+          remote_prepare = store.split("func prepareRemoteProject(", 1)[1].split("private func pruneDownloadedRemotePackages", 1)[0]
+          assert "downloadPackageFile" in remote_prepare
+          assert "installImportedPackage" not in remote_prepare
+          assert 'appendingPathComponent("vesper-inject-' in remote_prepare
+          assert "RemotePackageVault.load(for: remote)" in remote_prepare
+          assert "RemotePackageVault.store(packageData, for: remote)" in remote_prepare
+          vault = store.split("enum RemotePackageVault {", 1)[1].split("struct PatchStoreAlert", 1)[0]
+          assert "AES.GCM.seal" in vault and "AES.GCM.open" in vault
+          assert "PatchKeyStore.remoteVaultEncryptionKey" in vault
+          key_store = Path("ThreeOneOSFive/helpers/PatchKeyStore.swift").read_text()
+          assert "remoteVaultEncryptionKey(createIfMissing: Bool = true)" in key_store
+          library = Path("ThreeOneOSFive/helpers/PatchProjectLibrary.swift").read_text()
+          assert 'appendingPathComponent(".v"' in library
+          assert 'appendingPathComponent(".cache"' in library
+          ui = Path("ThreeOneOSFive/ContentView.swift").read_text()
+          assert "patchCard(" in ui
+          assert 'Text(isEnabled ? "INJECTED" : target)' in ui
+          assert "injectRemotePatch(remote, targetBundleID: targetBundleID)" in ui
+          assert "SAKKBackgroundVideo" not in ui and "AVPlayer" not in ui
+          assert "backgroundVideo" not in ui
+          assert "CATALOG FAILED — TAP TO RETRY" not in ui
+          assert "INJECT STATUS" not in ui
+          assert "patchStatusBanner" not in ui
+          assert "patchMessage" not in ui
+          assert "RESTORING…" in ui
+          assert "hasPreparedRemoteProject" in ui
+          assert "moreTab" in ui and "SettingsView()" in ui and "vesper.tab.profile" in ui
+          assert "Timer.publish" not in ui
+          assert "AnimatedHyperBackdrop" not in ui
+          assert "VesperBackdrop" in ui
+          settings = Path("ThreeOneOSFive/views/SettingsView.swift").read_text()
+          for key in ("vesper.profile.title", "vesper.profile.license_time_left", "vesper.profile.language", "vesper.profile.choose_language", "vesper.profile.sign_out"):
+              assert key in settings, key
+          assert "vesper.profile.appearance" not in settings and "vesper.profile.dark_mode" not in settings
+          assert "vesper.patch.vsp_disclaimer_title" in ui and "vesper.patch.vsp_disclaimer_message" in ui
+          assert "licenseManager.deactivate()" in settings
+          assert "VesperCard(" in settings
+          assert "settings.appearance" not in settings and "AppTheme.rainbowKey" not in settings and "discord.gg" not in settings
+          theme = Path("ThreeOneOSFive/views/DesignSystem.swift").read_text()
+          assert "static let accent" in theme and "static var pageBackground" in theme and "VesperToggleStyle" in theme and "VesperCard" in theme and "darkModeKey" in theme
+          assert "redKey" not in theme and "rainbowHue" not in theme
+          license_src = Path("ThreeOneOSFive/helpers/LicenseManager.swift").read_text()
+          assert "VESPER_HMAC_SECRET" not in license_src
+          assert "VesperLicenseSDK.verify" in license_src
+          assert "requestVesperDashContentSession" in license_src
+          assert "activation remains active" in license_src
+          assert "triggerDeadManSwitch" in license_src and "securityLocked" in license_src
+          assert "VesperSecurity.integrityViolation()" in license_src
+          assert "isActive = string(for: keyAccount)" not in license_src
+          verify_flow = license_src.split("private func verify(key:", 1)[1].split("private func finishVerification", 1)[0]
+          assert "VesperLicenseSDK.verify" in verify_flow and "requestVesperDashContentSession" in verify_flow
+          assert "VesperSecurity.integrityViolation()" in verify_flow
+          assert verify_flow.index("self.finishVerification(") < verify_flow.index("self.requestVesperDashContentSession(")
+          launch_flow = license_src.split("func beginLaunchSession()", 1)[1].split("func cancelPendingSilentCheck()", 1)[0]
+          assert "delete(clientSessionAccount)" in launch_flow and "isActive = false" in launch_flow
+          assert "securityLocked" in launch_flow
+          assert "verify(key: key, silent: true" in launch_flow
+          failed_verification = license_src.split("case .failure(.sdk(let error)):", 1)[1].split("\n        }\n    }", 1)[0]
+          assert "isActive = false" in failed_verification and "delete(clientSessionAccount)" in failed_verification
+          assert "isTransient" in license_src and "revalidateInBackground" in license_src
+          sdk_src = Path("ThreeOneOSFive/helpers/VesperLicenseSDK.swift").read_text()
+          assert "VesperHMACSecret" in sdk_src and "VesperPackageToken" in sdk_src
+          assert "VesperLicenseServerURL" in sdk_src and "VesperLicenseServerFallbackURL" in sdk_src
+          assert "VESPER-API-SIGNATURE-V3" in sdk_src and "VESPER-API-RESPONSE-SIGNATURE-V4" in sdk_src
+          assert "X-Vesper-Signature" in sdk_src and "X-Vesper-Nonce" in sdk_src
+          assert "verifyResponseV4" in sdk_src
+          assert "verifyResponseV2" not in sdk_src and "verifyResponse(payload:" not in sdk_src
+          assert "guard trustedV4 || trustedV2 else" not in sdk_src
+          assert not Path("ThreeOneOSFive/helpers/M3SBAPILicenseSDK.swift").exists()
+          for source in Path("ThreeOneOSFive").rglob("*.swift"):
+              text = source.read_text(encoding="utf-8")
+              assert "SAKK" not in text, source
+              assert "m3sb" not in text.lower(), source
+          for source in list(Path("vesperdash").glob("*.py")) + list(Path("vesperdash").glob("*.sh")) + list(Path("license-api").glob("*.py")) + [Path("build_unsigned.sh")]:
+              assert "m3sb" not in source.read_text(encoding="utf-8").lower(), source
+          security = Path("ThreeOneOSFive/helpers/VesperSecurity.swift").read_text()
+          assert '@_silgen_name("ptrace")' in security and "vesperRawPtrace(31, 0, nil, 0)" in security and "P_TRACED" in security and "installBindingToken" in security
+          assert "CFNetworkCopySystemProxySettings" in security and "proxyConfigured" in security
+          assert "debugger-parent" in security and "instrumentation-tool" in security and "instrumentation" in security and "dyld-environment" in security
+          assert "installInstrumentationConfiguration" in security
+          assert "installedSignatures" in security and "installedToolPaths" in security and "installedParentNameSubstrings" in security
+          assert "vesper-dead-man-lock" in security
+          decoys = Path("ThreeOneOSFive/helpers/VesperCredentialCache.swift").read_text()
+          assert sum(1 for line in decoys.splitlines() if line.strip().startswith('"')) >= 200
+          assert "VesperSecurity.install()" in Path("ThreeOneOSFive/App.swift").read_text()
+          license_src = Path("ThreeOneOSFive/helpers/LicenseManager.swift").read_text()
+          assert "enforceInstallBinding()" in license_src and "VesperSecurity.bindingAccount" in license_src
+          assert "VesperPinnedSession.shared" in license_src
+          remote_sync = Path("ThreeOneOSFive/helpers/VesperDashRemoteSync.swift").read_text()
+          assert "hasValidSignature" in remote_sync and "VESPER-POLICY-SIGNATURE-V1" in remote_sync
+          assert "policy.hasValidSignature()" in remote_sync
+          assert "VesperPinnedSession.shared" in remote_sync
+          assert "URLSession.shared" not in remote_sync and "URLSession.shared" not in license_src
+          assert "VesperPinnedSession" in sdk_src and "spkiPinsBase64" in sdk_src
+          assert "URLSession.shared" not in sdk_src
+          dash_server = Path("vesperdash/server.py").read_text()
+          assert "signed_release_policy" in dash_server and "VESPERDASH_POLICY_SIGNING_SEED" in dash_server
+          assert "VESPER-POLICY-SIGNATURE-V1" in dash_server
+          print("Verified: private storage, on-demand AES-GCM encrypted single-file remote package vault, Release stripping, VESPER design and hardening are configured.")
+          PY
+
+      - name: Build unsigned IPA
+        env:
+          VESPER_PACKAGE_TOKEN: ${{ secrets.VESPER_PACKAGE_TOKEN }}
+          VESPER_HMAC_SECRET: ${{ secrets.VESPER_HMAC_SECRET }}
+          VESPER_LICENSE_URL: ${{ vars.VESPER_LICENSE_URL }}
+          VESPER_LICENSE_URL_FALLBACK: ${{ vars.VESPER_LICENSE_URL_FALLBACK }}
+        run: |
+          chmod +x build_unsigned.sh build_esign_ready_ipa.sh
+          ./build_unsigned.sh
+
+      - name: Prepare IPA
+        run: ./build_esign_ready_ipa.sh build/VESPER-Build-49-unsigned.ipa
+
+      - name: Verify direct VESPER licensing, app identity and lean executable
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/vesper-ipa-check
+          mkdir -p /tmp/vesper-ipa-check
+          unzip -q build/VESPER-Build-49-unsigned.ipa -d /tmp/vesper-ipa-check
+          APP_DIR="$(find /tmp/vesper-ipa-check/Payload -maxdepth 1 -name '*.app' -type d -print -quit)"
+          APP_PLIST="$APP_DIR/Info.plist"
+          APP_EXECUTABLE="$APP_DIR/VESPER"
+          test "$(wc -c < "$APP_EXECUTABLE" | tr -d ' ')" -ge $((400 * 1024 * 1024))
+          test "$(basename "$APP_DIR")" = "VESPER.app"
+          test -f "$APP_PLIST"
+          test -f "$APP_EXECUTABLE"
+          if find "$APP_DIR" -type d -name '*.lproj' -print -quit | grep -q .; then
+            echo 'Localized .lproj folders should be embedded in the VESPER executable.' >&2
+            exit 1
+          fi
+          python3 embed_app_resources.py --verify "$APP_DIR"
+          python3 - "$APP_DIR" "$APP_PLIST" <<'PY'
+          import plistlib
+          import sys
+          from pathlib import Path
+
+          app_dir = Path(sys.argv[1])
+          plist_path = Path(sys.argv[2])
+          with plist_path.open("rb") as stream:
+              info = plistlib.load(stream)
+          if info.get("CFBundleVersion") != "49":
+              raise SystemExit("Expected VESPER Build 49.")
+          if info.get("CFBundleDisplayName") != "ULTRA EGO VSP" or info.get("CFBundleExecutable") != "VESPER":
+              raise SystemExit("The VESPER app display name or executable name is incorrect.")
+          if info.get("UIFileSharingEnabled") or info.get("LSSupportsOpeningDocumentsInPlace"):
+              raise SystemExit("App-wide Documents sharing must remain disabled.")
+          if len(info.get("VesperPackageToken", "")) < 16:
+              raise SystemExit("VesperPackageToken missing; configure GitHub Actions secret VESPER_PACKAGE_TOKEN.")
+          if len(info.get("VesperHMACSecret", "")) < 32:
+              raise SystemExit("VesperHMACSecret missing; configure GitHub Actions secret VESPER_HMAC_SECRET.")
+          if not info.get("VesperLicenseServerURL", "").startswith("https://"):
+              raise SystemExit("VesperLicenseServerURL must use HTTPS; configure repository variable VESPER_LICENSE_URL.")
+          fallback = info.get("VesperLicenseServerFallbackURL", "")
+          if fallback and not fallback.startswith("https://"):
+              raise SystemExit("VesperLicenseServerFallbackURL must use HTTPS.")
+          print("Verified: direct VESPER SDK configuration, resource footer and executable padding are present.")
+          PY
+          IPA_BYTES="$(wc -c < build/VESPER-Build-49-unsigned.ipa | tr -d ' ')"
+          echo "Compressed IPA size: ${IPA_BYTES} bytes"
+      - name: Publish IPA release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ultra-ego-vsp-build-${GITHUB_RUN_ID}"
+          gh release create "$TAG" build/VESPER-Build-49-unsigned.ipa \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ULTRA EGO VSP Build ${GITHUB_RUN_ID}" \
+            --notes "Unsigned ULTRA EGO VSP IPA built from ${GITHUB_SHA}." \
+            --target "$GITHUB_SHA"
